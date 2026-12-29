@@ -9,7 +9,7 @@ use crate::constants::Side;
 use crate::display::context::all_matched_lines_filled;
 use crate::display::hunks::{matched_lines_indexes_for_hunk, Hunk};
 use crate::display::style::{
-    self, apply_colors, apply_line_number_color, color_positions, novel_style, replace_tabs,
+    self, apply_colors, apply_line_number_color, color_positions, novel_style, replace_tabs_owned,
     split_and_apply, width_respecting_tabs, BackgroundColor,
 };
 use crate::hash::{DftHashMap, DftHashSet};
@@ -476,12 +476,12 @@ pub(crate) fn print(
     // Style positions are relative to the source code offsets. Now
     // that we've applied styling, we can replace tabs.
     let lhs_colored_lines: Vec<_> = lhs_colored_lines
-        .iter()
-        .map(|l| replace_tabs(l, display_options.tab_width))
+        .into_iter()
+        .map(|l| replace_tabs_owned(l, display_options.tab_width))
         .collect();
     let rhs_colored_lines: Vec<_> = rhs_colored_lines
-        .iter()
-        .map(|l| replace_tabs(l, display_options.tab_width))
+        .into_iter()
+        .map(|l| replace_tabs_owned(l, display_options.tab_width))
         .collect();
 
     if lhs_src.is_empty()
