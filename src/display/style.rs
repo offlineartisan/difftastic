@@ -1,6 +1,7 @@
 //! Apply colours and styling to strings.
 
 use std::cmp::{max, min};
+use std::fmt::{self, Write as _};
 
 use line_numbers::{LineNumber, SingleLineSpan};
 use owo_colors::{OwoColorize, Style};
@@ -26,16 +27,23 @@ impl BackgroundColor {
 }
 
 /// Find the largest byte offset in `s` that gives the longest
-/// starting substring whose display width does not exceed `width`.
+/// starting substring whose display width does not exceed `width`,
+/// resuming from a prefix `s[..start_offset]` whose display width is
+/// already known to be `current_width <= width`.
 ///
 /// If `s` contains full-width Unicode characters, or emoji, or tabs,
 /// its display width may be less than `width`.
-fn byte_offset_for_width(s: &str, width: usize, tab_width: usize) -> usize {
-    let mut current_offset = 0;
-    let mut current_width = 0;
+fn byte_offset_for_width_from(
+    s: &str,
+    start_offset: usize,
+    mut current_width: usize,
+    width: usize,
+    tab_width: usize,
+) -> usize {
+    let mut current_offset = start_offset;
 
-    for (offset, ch) in s.char_indices() {
-        current_offset = offset;
+    for (rel_offset, ch) in s[start_offset..].char_indices() {
+        current_offset = start_offset + rel_offset;
 
         let char_width = if ch == '\t' {
             tab_width
@@ -52,19 +60,113 @@ fn byte_offset_for_width(s: &str, width: usize, tab_width: usize) -> usize {
     current_offset
 }
 
+/// Write `count` ASCII space characters to `out` without allocating.
+fn write_spaces(out: &mut impl fmt::Write, mut count: usize) -> fmt::Result {
+    const SPACES: &str = "                                                                ";
+    while count >= SPACES.len() {
+        out.write_str(SPACES)?;
+        count -= SPACES.len();
+    }
+    if count > 0 {
+        out.write_str(&SPACES[..count])?;
+    }
+    Ok(())
+}
+
+/// Append `count` ASCII space characters to `out` without allocating.
+fn push_spaces(out: &mut String, count: usize) {
+    let _ = write_spaces(out, count);
+}
+
+/// Adapter that formats a `&str` with each `'\t'` expanded to `tab_width`
+/// spaces without allocating.
+struct TabsAsSpaces<'a>(&'a str, usize);
+
+impl fmt::Display for TabsAsSpaces<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for part in self.0.split('\t') {
+            if !first {
+                write_spaces(f, self.1)?;
+            }
+            first = false;
+            f.write_str(part)?;
+        }
+        Ok(())
+    }
+}
+
+fn push_str_replace_tabs_unchecked(out: &mut String, s: &str, tab_width: usize) {
+    let mut first = true;
+    for part in s.split('\t') {
+        if !first {
+            push_spaces(out, tab_width);
+        }
+        first = false;
+        out.push_str(part);
+    }
+}
+
+/// Append `s` to `out`, expanding each `'\t'` to `tab_width` spaces without
+/// intermediate allocations.
+fn push_str_replace_tabs(out: &mut String, s: &str, tab_width: usize) {
+    if !s.contains('\t') {
+        out.push_str(s);
+        return;
+    }
+
+    push_str_replace_tabs_unchecked(out, s, tab_width);
+}
+
+/// Append `s` to `out` wrapped in `style`'s ANSI escape codes (if non-plain)
+/// without allocating an intermediate `String`.
+fn push_styled_str(out: &mut String, s: &str, style: Style) {
+    if style.is_plain() {
+        out.push_str(s);
+    } else {
+        let _ = write!(out, "{}", s.style(style));
+    }
+}
+
+/// Append `s` to `out` with tabs expanded to `tab_width` spaces and wrapped
+/// in `style`'s ANSI escape codes (if non-plain), without intermediate
+/// allocations.
+fn push_styled_replace_tabs(out: &mut String, s: &str, style: Style, tab_width: usize) {
+    if style.is_plain() {
+        push_str_replace_tabs(out, s, tab_width);
+    } else if !s.contains('\t') {
+        let _ = write!(out, "{}", s.style(style));
+    } else {
+        let _ = write!(out, "{}", TabsAsSpaces(s, tab_width).style(style));
+    }
+}
+
 fn substring_by_byte(s: &str, start: usize, end: usize) -> &str {
     &s[start..end]
 }
 
-fn substring_by_byte_replace_tabs(s: &str, start: usize, end: usize, tab_width: usize) -> String {
-    let s = s[start..end].to_string();
-    s.replace('\t', &" ".repeat(tab_width))
-}
-
 pub(crate) fn width_respecting_tabs(s: &str, tab_width: usize) -> usize {
+    if tab_width >= 1 {
+        let mut width = 0;
+        let mut all_printable_ascii_or_tab = true;
+        for &b in s.as_bytes() {
+            if b.wrapping_sub(b' ') < (0x7f - b' ') {
+                width += 1;
+            } else if b == b'\t' {
+                width += tab_width;
+            } else {
+                all_printable_ascii_or_tab = false;
+                break;
+            }
+        }
+        if all_printable_ascii_or_tab {
+            return width;
+        }
+    }
+
     let display_width = s.width();
 
-    let tab_count = s.matches('\t').count();
+    let tab_count = s.as_bytes().iter().filter(|&&b| b == b'\t').count();
     // "\t".width() is 1 on 0.1.13 and 0.2.x of unicode-width, but
     // "\t".width() is 0 on <=0.1.12 and 0.1.14 of unicode-width. Be
     // defensive against both cases.
@@ -84,48 +186,128 @@ pub(crate) fn width_respecting_tabs(s: &str, tab_width: usize) -> usize {
 /// split_string_by_width("fooba", 3, TAB_WIDTH) // vec![("foo", 0), ("ba", 1)]
 /// ```
 fn split_string_by_width(s: &str, max_width: usize, tab_width: usize) -> Vec<(&str, usize)> {
-    let mut parts: Vec<(&str, usize)> = vec![];
+    let mut parts: Vec<(&str, usize)> = if max_width > 0 && s.len() > max_width {
+        Vec::with_capacity(s.len() / max_width + 1)
+    } else {
+        Vec::with_capacity(1)
+    };
     let mut s = s;
 
-    // Optimisation: width_respecting_tabs() walks the whole string,
-    // which is slow when we have files with massive lines.
-    //
-    // A single character (grapheme) in UTF-8 can be 1, 2, 3 or 4
-    // bytes. A character's display width can be 0 (control
-    // characters), 1 (the typical case), 2 (e.g. fullwidth characters
-    // in Chinese, Japanese and Korean) or 4 (the default width for
-    // tabs in difftastic).
-    //
-    // Ignoring control characters, this means an n-byte UTF-8 string
-    // has a display width of at least n/4 characters. Check that case
-    // first, because it's a cheap conservative calculation.
-    while s.len() / 4 > max_width || width_respecting_tabs(s, tab_width) > max_width {
-        let offset = byte_offset_for_width(s, max_width, tab_width);
+    loop {
+        // Fast path for printable ASCII and tabs: scan bytes once to compute
+        // both the split offset and exact display width without walking the
+        // remaining string or calling into `unicode-width`.
+        let mut ascii_prefix_offset = 0;
+        let mut ascii_prefix_width = 0;
+        if tab_width >= 1 {
+            let bytes = s.as_bytes();
+            let mut offset = 0;
+            let mut current_width = 0;
+            let mut split_here = false;
+            let mut hit_non_ascii_or_ctrl = false;
+
+            while offset < bytes.len() {
+                let b = bytes[offset];
+                let char_width = if b.wrapping_sub(b' ') < (0x7f - b' ') {
+                    1
+                } else if b == b'\t' {
+                    tab_width
+                } else {
+                    hit_non_ascii_or_ctrl = true;
+                    break;
+                };
+
+                if current_width + char_width > max_width {
+                    split_here = true;
+                    break;
+                }
+
+                current_width += char_width;
+                offset += 1;
+            }
+
+            if split_here {
+                let part = substring_by_byte(s, 0, offset);
+                s = substring_by_byte(s, offset, s.len());
+                parts.push((part, max_width - current_width));
+                continue;
+            } else if !hit_non_ascii_or_ctrl {
+                if parts.is_empty() || !s.is_empty() {
+                    parts.push((s, max_width - current_width));
+                }
+                break;
+            }
+
+            ascii_prefix_offset = offset;
+            ascii_prefix_width = current_width;
+        }
+
+        // General path for non-ASCII UTF-8 and control characters.
+        //
+        // Optimisation: width_respecting_tabs() walks the whole string,
+        // which is slow when we have files with massive lines.
+        //
+        // A single character (grapheme) in UTF-8 can be 1, 2, 3 or 4
+        // bytes. Ignoring control characters, an n-byte UTF-8 string
+        // has a display width of at least n/4 characters. Check that case
+        // first, because it's a cheap conservative calculation.
+        let needs_split = if s.len() / 4 > max_width {
+            true
+        } else {
+            let remaining_width = width_respecting_tabs(s, tab_width);
+            if remaining_width > max_width {
+                true
+            } else {
+                if parts.is_empty() || !s.is_empty() {
+                    parts.push((s, max_width - remaining_width));
+                }
+                false
+            }
+        };
+
+        if !needs_split {
+            break;
+        }
+
+        let offset = byte_offset_for_width_from(
+            s,
+            ascii_prefix_offset,
+            ascii_prefix_width,
+            max_width,
+            tab_width,
+        );
 
         let part = substring_by_byte(s, 0, offset);
         s = substring_by_byte(s, offset, s.len());
 
         let part_width = width_respecting_tabs(part, tab_width);
-        let padding = if part_width < max_width {
-            max_width - part_width
-        } else {
-            0
-        };
+        let padding = max_width.saturating_sub(part_width);
         parts.push((part, padding));
-    }
-
-    if parts.is_empty() || !s.is_empty() {
-        parts.push((s, max_width - width_respecting_tabs(s, tab_width)));
     }
 
     parts
 }
 
 /// Return a copy of `src` with all the tab characters replaced by
-/// `tab_width` strings.
+/// `tab_width` spaces.
 pub(crate) fn replace_tabs(src: &str, tab_width: usize) -> String {
-    let tab_as_spaces = " ".repeat(tab_width);
-    src.replace('\t', &tab_as_spaces)
+    if !src.contains('\t') {
+        return src.to_owned();
+    }
+
+    let mut res = String::with_capacity(src.len());
+    push_str_replace_tabs_unchecked(&mut res, src, tab_width);
+    res
+}
+
+/// Replace all tab characters in `src` with `tab_width` spaces, returning
+/// `src` unchanged without reallocating when it contains no tabs.
+pub(crate) fn replace_tabs_owned(src: String, tab_width: usize) -> String {
+    if !src.contains('\t') {
+        return src;
+    }
+
+    replace_tabs(&src, tab_width)
 }
 
 /// Split `line` (from the source code) into multiple lines of
@@ -149,35 +331,63 @@ pub(crate) fn split_and_apply(
         tab_width
     );
 
-    if styles.is_empty() && !line.trim().is_empty() {
-        return split_string_by_width(line, max_len, tab_width)
+    let line_parts = split_string_by_width(line, max_len, tab_width);
+
+    if styles.is_empty() {
+        return line_parts
             .into_iter()
             .map(|(part, pad)| {
-                let part = replace_tabs(part, tab_width);
-
-                let mut parts = String::with_capacity(part.len() + pad);
-                parts.push_str(&part);
+                let extra_pad = if matches!(side, Side::Left) { pad } else { 0 };
+                let mut res = String::with_capacity(part.len() + extra_pad);
+                push_str_replace_tabs(&mut res, part, tab_width);
 
                 if matches!(side, Side::Left) {
-                    parts.push_str(&" ".repeat(pad));
+                    push_spaces(&mut res, pad);
                 }
-                parts
+                res
             })
             .collect();
     }
 
-    let mut styled_parts = vec![];
+    let mut styled_parts = Vec::with_capacity(line_parts.len());
     let mut part_start = 0;
+    let mut style_idx = 0;
 
-    for (line_part, pad) in split_string_by_width(line, max_len, tab_width) {
-        let mut res = String::with_capacity(line_part.len() + pad);
-        let mut prev_style_end = 0;
-        for (span, style) in styles {
+    for (line_part, pad) in line_parts {
+        let part_len = byte_len(line_part);
+        let part_end = part_start + part_len;
+
+        // Skip prefix spans that end at or before `part_start`. When
+        // `part_len > 0`, any prefix span with `start_col <= end_col <=
+        // part_start` cannot trigger the `start_col >= part_end` break or
+        // emit output for this part, and leaves `prev_style_end <= part_start`.
+        if part_len > 0 {
+            while style_idx < styles.len() {
+                let span = styles[style_idx].0;
+                if span.start_col <= span.end_col && span.end_col as usize <= part_start {
+                    style_idx += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let extra_pad = if matches!(side, Side::Left) { pad } else { 0 };
+        let style_slack =
+            if style_idx < styles.len() && (styles[style_idx].0.start_col as usize) < part_end {
+                16
+            } else {
+                0
+            };
+        let mut res = String::with_capacity(part_len + extra_pad + style_slack);
+
+        let mut prev_style_end = part_start;
+        for (span, style) in &styles[style_idx..] {
             let start_col = span.start_col as usize;
             let end_col = span.end_col as usize;
 
             // The remaining spans are beyond the end of this line_part.
-            if start_col >= part_start + byte_len(line_part) {
+            if start_col >= part_end {
                 break;
             }
 
@@ -185,23 +395,25 @@ pub(crate) fn split_and_apply(
             if start_col > part_start && prev_style_end < start_col {
                 // Then append that text without styling.
                 let unstyled_start = max(prev_style_end, part_start);
-                res.push_str(&substring_by_byte_replace_tabs(
-                    line_part,
-                    unstyled_start - part_start,
-                    start_col - part_start,
+                push_str_replace_tabs(
+                    &mut res,
+                    substring_by_byte(
+                        line_part,
+                        unstyled_start - part_start,
+                        start_col - part_start,
+                    ),
                     tab_width,
-                ));
+                );
             }
 
             // Apply style to the substring in this span.
             if end_col > part_start {
-                let span_s = substring_by_byte_replace_tabs(
+                let span_s = substring_by_byte(
                     line_part,
-                    max(0, span.start_col as isize - part_start as isize) as usize,
-                    min(byte_len(line_part), end_col - part_start),
-                    tab_width,
+                    start_col.saturating_sub(part_start),
+                    min(part_len, end_col - part_start),
                 );
-                res.push_str(&span_s.style(*style).to_string());
+                push_styled_replace_tabs(&mut res, span_s, *style, tab_width);
             }
             prev_style_end = end_col;
         }
@@ -213,32 +425,29 @@ pub(crate) fn split_and_apply(
         }
 
         // Unstyled text after the last span.
-        if prev_style_end < part_start + byte_len(line_part) {
-            let span_s = &substring_by_byte_replace_tabs(
-                line_part,
-                prev_style_end - part_start,
-                byte_len(line_part),
+        if prev_style_end < part_end {
+            push_str_replace_tabs(
+                &mut res,
+                substring_by_byte(line_part, prev_style_end - part_start, part_len),
                 tab_width,
             );
-            res.push_str(span_s);
         }
 
         if matches!(side, Side::Left) {
-            res.push_str(&" ".repeat(pad));
+            push_spaces(&mut res, pad);
         }
 
         styled_parts.push(res);
-        part_start += byte_len(line_part);
+        part_start = part_end;
     }
 
     styled_parts
 }
 
-/// Return a copy of `line` with styles applied to all the spans
-/// specified.
-fn apply_line(line: &str, styles: &[(SingleLineSpan, Style)]) -> String {
+/// Append `line` with styles applied to all the spans specified into
+/// `styled_line`.
+fn apply_line_into(styled_line: &mut String, line: &str, styles: &[(SingleLineSpan, Style)]) {
     let line_bytes = byte_len(line);
-    let mut styled_line = String::with_capacity(line.len());
     let mut i = 0;
     for (span, style) in styles {
         let start_col = span.start_col as usize;
@@ -257,16 +466,14 @@ fn apply_line(line: &str, styles: &[(SingleLineSpan, Style)]) -> String {
 
         // Apply style to the substring in this span.
         let span_s = substring_by_byte(line, start_col, min(line_bytes, end_col));
-        styled_line.push_str(&span_s.style(*style).to_string());
+        push_styled_str(styled_line, span_s, *style);
         i = end_col;
     }
 
     // Unstyled text after the last span.
     if i < line_bytes {
-        let span_s = substring_by_byte(line, i, line_bytes);
-        styled_line.push_str(span_s);
+        styled_line.push_str(substring_by_byte(line, i, line_bytes));
     }
-    styled_line
 }
 
 fn group_by_line(
@@ -274,11 +481,7 @@ fn group_by_line(
 ) -> DftHashMap<LineNumber, Vec<(SingleLineSpan, Style)>> {
     let mut ranges_by_line: DftHashMap<_, Vec<_>> = DftHashMap::default();
     for range in ranges {
-        if let Some(matching_ranges) = ranges_by_line.get_mut(&range.0.line) {
-            (*matching_ranges).push(*range);
-        } else {
-            ranges_by_line.insert(range.0.line, vec![*range]);
-        }
+        ranges_by_line.entry(range.0.line).or_default().push(*range);
     }
 
     ranges_by_line
@@ -289,16 +492,49 @@ fn group_by_line(
 ///
 /// Tolerant against lines in `s` being shorter than the spans.
 fn style_lines(lines: &[&str], styles: &[(SingleLineSpan, Style)]) -> Vec<String> {
+    let mut styled_lines = Vec::with_capacity(lines.len());
+
+    // Fast path when `styles` are already ordered by line number (the common
+    // case outside `--ignore-comments`): walk a slice cursor directly without
+    // building a per-line hash map of `Vec`s.
+    if styles.windows(2).all(|w| w[0].0.line <= w[1].0.line) {
+        let mut cursor = 0;
+        for (i, line) in lines.iter().enumerate() {
+            let line_num: LineNumber = (i as u32).into();
+            while cursor < styles.len() && styles[cursor].0.line < line_num {
+                cursor += 1;
+            }
+            let start = cursor;
+            while cursor < styles.len() && styles[cursor].0.line == line_num {
+                cursor += 1;
+            }
+            let ranges = &styles[start..cursor];
+            let styled_count = ranges.iter().filter(|(_, s)| !s.is_plain()).count();
+            let mut styled_line = String::with_capacity(line.len() + 1 + styled_count * 12);
+            if !ranges.is_empty() {
+                apply_line_into(&mut styled_line, line, ranges);
+            } else {
+                styled_line.push_str(line);
+            }
+            styled_line.push('\n');
+            styled_lines.push(styled_line);
+        }
+        return styled_lines;
+    }
+
     let mut ranges_by_line = group_by_line(styles);
 
-    let mut styled_lines = Vec::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {
-        let mut styled_line = String::with_capacity(line.len());
-        let ranges = ranges_by_line
-            .remove::<LineNumber>(&(i as u32).into())
-            .unwrap_or_default();
-
-        styled_line.push_str(&apply_line(line, &ranges));
+        let ranges = ranges_by_line.remove::<LineNumber>(&(i as u32).into());
+        let styled_count = ranges
+            .as_deref()
+            .map_or(0, |r| r.iter().filter(|(_, s)| !s.is_plain()).count());
+        let mut styled_line = String::with_capacity(line.len() + 1 + styled_count * 12);
+        if let Some(ranges) = ranges {
+            apply_line_into(&mut styled_line, line, &ranges);
+        } else {
+            styled_line.push_str(line);
+        }
         styled_line.push('\n');
         styled_lines.push(styled_line);
     }
@@ -319,48 +555,9 @@ pub(crate) fn novel_style(style: Style, side: Side, background: BackgroundColor)
     }
 }
 
-/// Merge spans where the end of one span matches the start of the
-/// next span.
-///
-/// This reduces the number of ANSI character codes in the
-/// output. This is negligible for performance, but makes regression
-/// testing easier for difftastic.
-///
-/// The file compare.expected contains hashes of the output, so it
-/// considers `<green>ab</green>` to be distinct from
-/// `<green>a</green><green>b</green>`. Merging the spans normalises
-/// the output to `<green>ab</green>`.
-fn merge_adjacent(items: &[(SingleLineSpan, Style)]) -> Vec<(SingleLineSpan, Style)> {
-    let mut merged: Vec<(SingleLineSpan, Style)> = vec![];
-    let mut prev_item: Option<(SingleLineSpan, Style)> = None;
-
-    for (span, style) in items.iter().copied() {
-        match prev_item.take() {
-            Some((mut prev_span, prev_style)) => {
-                if prev_style == style
-                    && prev_span.line == span.line
-                    && prev_span.end_col == span.start_col
-                {
-                    prev_span.end_col = span.end_col;
-                    prev_item = Some((prev_span, style));
-                } else {
-                    merged.push((prev_span, prev_style));
-                    prev_item = Some((span, style));
-                }
-            }
-            None => {
-                prev_item = Some((span, style));
-            }
-        }
-    }
-
-    if let Some(last_item) = prev_item {
-        merged.push(last_item);
-    }
-
-    merged
-}
-
+/// Compute styles for `mps`, merging adjacent spans with the same style on
+/// the same line so that the output has minimal ANSI escape codes and matches
+/// `compare.expected` hashes.
 pub(crate) fn color_positions(
     side: Side,
     background: BackgroundColor,
@@ -368,7 +565,8 @@ pub(crate) fn color_positions(
     file_format: &FileFormat,
     mps: &[MatchedPos],
 ) -> Vec<(SingleLineSpan, Style)> {
-    let mut styles = vec![];
+    let mut merged: Vec<(SingleLineSpan, Style)> = Vec::with_capacity(mps.len());
+    let mut prev_item: Option<(SingleLineSpan, Style)> = None;
     for mp in mps {
         let mut style = Style::new();
         match mp.kind {
@@ -437,10 +635,32 @@ pub(crate) fn color_positions(
                 }
             }
         };
-        styles.push((mp.pos, style));
+
+        let span = mp.pos;
+        match prev_item.take() {
+            Some((mut prev_span, prev_style)) => {
+                if prev_style == style
+                    && prev_span.line == span.line
+                    && prev_span.end_col == span.start_col
+                {
+                    prev_span.end_col = span.end_col;
+                    prev_item = Some((prev_span, style));
+                } else {
+                    merged.push((prev_span, prev_style));
+                    prev_item = Some((span, style));
+                }
+            }
+            None => {
+                prev_item = Some((span, style));
+            }
+        }
     }
 
-    merge_adjacent(&styles)
+    if let Some(last_item) = prev_item {
+        merged.push(last_item);
+    }
+
+    merged
 }
 
 pub(crate) fn apply_colors(
@@ -726,5 +946,340 @@ mod tests {
             Side::Left,
         );
         assert_eq!(res, vec!["foobar", "      "])
+    }
+
+    #[test]
+    fn test_replace_tabs_and_owned() {
+        for tab_width in [1, 2, 4, 8, 70] {
+            let spaces = " ".repeat(tab_width);
+            for s in [
+                "",
+                "plain ascii text",
+                "\t",
+                "\t\t",
+                "a\tb\tc",
+                "\tleading",
+                "trailing\t",
+            ] {
+                let expected = s.replace('\t', &spaces);
+                assert_eq!(replace_tabs(s, tab_width), expected);
+
+                let owned = s.to_owned();
+                let orig_ptr = owned.as_ptr();
+                let replaced = replace_tabs_owned(owned, tab_width);
+                assert_eq!(replaced, expected);
+                if !s.contains('\t') {
+                    assert_eq!(replaced.as_ptr(), orig_ptr);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_width_respecting_tabs_control_and_unicode() {
+        let samples = [
+            "",
+            "printable ascii 0123456789!~",
+            "a\tb\tc",
+            "\x00",
+            "a\x07b",
+            "a\r\nb",
+            "\x7f",
+            "a\u{300}b",
+            "漢字\tテスト",
+            "👨‍👩‍👧",
+            "#\u{fe0f}\u{20e3}",
+        ];
+        for tab_width in [1, 2, 4, 8] {
+            for s in samples {
+                let tab_count = s.matches('\t').count();
+                let expected = s.width() + tab_count * (tab_width - "\t".width());
+                assert_eq!(
+                    width_respecting_tabs(s, tab_width),
+                    expected,
+                    "width mismatch for {:?} with tab_width {}",
+                    s,
+                    tab_width
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_split_string_by_width_edge_cases() {
+        assert_eq!(split_string_by_width("", 5, 4), vec![("", 5)]);
+        assert_eq!(
+            split_string_by_width("ab\tcd", 4, 4),
+            vec![("ab", 2), ("\t", 0), ("cd", 2)]
+        );
+        assert_eq!(
+            split_string_by_width("a\tbc", 5, 4),
+            vec![("a\t", 0), ("bc", 3)]
+        );
+
+        // Combining mark right at the wrap boundary must stay with the base char.
+        let combining = format!("{}\u{300}z", "a".repeat(80));
+        let expected_head = format!("{}\u{300}", "a".repeat(80));
+        assert_eq!(
+            split_string_by_width(&combining, 80, 4),
+            vec![(expected_head.as_str(), 0), ("z", 79)]
+        );
+
+        // Long line with scattered non-ASCII exercises resuming after the ASCII prefix.
+        let long_mixed = format!("{}é{}", "a".repeat(10), "b".repeat(40));
+        let parts = split_string_by_width(&long_mixed, 12, 4);
+        assert_eq!(parts[0], ("aaaaaaaaaaéb", 0));
+        assert_eq!(
+            parts.iter().map(|(p, _)| *p).collect::<String>(),
+            long_mixed
+        );
+
+        // Control chars and ZWJ emoji follow the unicode-width fallback.
+        assert_eq!(
+            split_string_by_width("ab\x00cd", 3, 2),
+            vec![("ab\x00c", 0), ("d", 2)]
+        );
+        assert_eq!(split_string_by_width("ab👨‍👩‍👧", 6, 2), vec![("ab👨‍👩‍👧", 2)]);
+    }
+
+    #[test]
+    fn test_split_and_apply_empty_styles_sides_and_large_pad() {
+        let left = split_and_apply("a\tb", 70, 4, &[], Side::Left);
+        assert_eq!(left, vec![format!("a    b{}", " ".repeat(64))]);
+
+        let right = split_and_apply("a\tb", 70, 4, &[], Side::Right);
+        assert_eq!(right, vec!["a    b"]);
+
+        assert_eq!(
+            split_and_apply("hello", 3, 2, &[], Side::Left),
+            vec!["hel", "lo "]
+        );
+        assert_eq!(
+            split_and_apply("hello", 3, 2, &[], Side::Right),
+            vec!["hel", "lo"]
+        );
+    }
+
+    #[test]
+    fn test_split_and_apply_colored_multiline_and_tabs() {
+        let red = Style::new().bright_red().bold();
+        let green = Style::new().green();
+        let italic = Style::new().italic();
+        let line = "a\tbc\tdf\tghij";
+        let styles = [
+            (
+                SingleLineSpan {
+                    line: 0.into(),
+                    start_col: 0,
+                    end_col: 3,
+                },
+                red,
+            ),
+            (
+                SingleLineSpan {
+                    line: 0.into(),
+                    start_col: 5,
+                    end_col: 9,
+                },
+                green,
+            ),
+            (
+                SingleLineSpan {
+                    line: 0.into(),
+                    start_col: 10,
+                    end_col: 12,
+                },
+                italic,
+            ),
+        ];
+
+        let got = split_and_apply(line, 4, 2, &styles, Side::Left);
+        let expected = vec![
+            format!("{}", "a  b".style(red)),
+            format!("c  {}", "d".style(green)),
+            format!("{}", "f  g".style(green)),
+            format!("h{} ", "ij".style(italic)),
+        ];
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn test_split_and_apply_unsorted_and_overlapping_spans() {
+        let red = Style::new().red();
+        let blue = Style::new().blue();
+        let bold = Style::new().bold();
+        let line = "0123456789abcdef";
+        // Unsorted spans matching `--ignore-comments` appending comment spans
+        // at the end of a line's style list, plus a crossing span.
+        let styles = [
+            (
+                SingleLineSpan {
+                    line: 0.into(),
+                    start_col: 0,
+                    end_col: 2,
+                },
+                red,
+            ),
+            (
+                SingleLineSpan {
+                    line: 0.into(),
+                    start_col: 6,
+                    end_col: 12,
+                },
+                blue,
+            ),
+            (
+                SingleLineSpan {
+                    line: 0.into(),
+                    start_col: 2,
+                    end_col: 5,
+                },
+                bold,
+            ),
+            (
+                SingleLineSpan {
+                    line: 0.into(),
+                    start_col: 13,
+                    end_col: 16,
+                },
+                red,
+            ),
+        ];
+
+        // Reference implementation restarting from index 0 on every part.
+        let parts = split_string_by_width(line, 4, 2);
+        let mut expected = Vec::new();
+        let mut part_start = 0;
+        for (line_part, pad) in parts {
+            let part_len = byte_len(line_part);
+            let part_end = part_start + part_len;
+            let mut res = String::new();
+            let mut prev_style_end = part_start;
+            for (span, style) in &styles {
+                let start_col = span.start_col as usize;
+                let end_col = span.end_col as usize;
+                if start_col >= part_end {
+                    break;
+                }
+                if start_col > part_start && prev_style_end < start_col {
+                    let unstyled_start = max(prev_style_end, part_start);
+                    res.push_str(&replace_tabs(
+                        substring_by_byte(
+                            line_part,
+                            unstyled_start - part_start,
+                            start_col - part_start,
+                        ),
+                        2,
+                    ));
+                }
+                if end_col > part_start {
+                    let span_s = replace_tabs(
+                        substring_by_byte(
+                            line_part,
+                            start_col.saturating_sub(part_start),
+                            min(part_len, end_col - part_start),
+                        ),
+                        2,
+                    );
+                    res.push_str(&span_s.style(*style).to_string());
+                }
+                prev_style_end = end_col;
+            }
+            if prev_style_end < part_start {
+                prev_style_end = part_start;
+            }
+            if prev_style_end < part_end {
+                res.push_str(&replace_tabs(
+                    substring_by_byte(line_part, prev_style_end - part_start, part_len),
+                    2,
+                ));
+            }
+            res.push_str(&" ".repeat(pad));
+            expected.push(res);
+            part_start = part_end;
+        }
+
+        assert_eq!(split_and_apply(line, 4, 2, &styles, Side::Left), expected);
+    }
+
+    #[test]
+    fn test_style_lines_sorted_and_unsorted_and_color_positions_merge() {
+        let lines = ["alpha", "beta", "gamma"];
+        let red = Style::new().red();
+        let bold = Style::new().bold();
+
+        let sorted_styles = [
+            (
+                SingleLineSpan {
+                    line: 0.into(),
+                    start_col: 0,
+                    end_col: 2,
+                },
+                red,
+            ),
+            (
+                SingleLineSpan {
+                    line: 2.into(),
+                    start_col: 1,
+                    end_col: 5,
+                },
+                bold,
+            ),
+        ];
+        let unsorted_styles = [sorted_styles[1], sorted_styles[0]];
+
+        let expected = vec![
+            format!("{}pha\n", "al".style(red)),
+            "beta\n".to_owned(),
+            format!("g{}\n", "amma".style(bold)),
+        ];
+        assert_eq!(style_lines(&lines, &sorted_styles), expected);
+        assert_eq!(style_lines(&lines, &unsorted_styles), expected);
+
+        // Verify adjacent same-style spans merge while separated/different spans do not.
+        let mps = [
+            MatchedPos {
+                kind: MatchKind::Novel {
+                    highlight: TokenKind::Atom(AtomKind::Normal),
+                },
+                pos: SingleLineSpan {
+                    line: 0.into(),
+                    start_col: 0,
+                    end_col: 2,
+                },
+            },
+            MatchedPos {
+                kind: MatchKind::Novel {
+                    highlight: TokenKind::Atom(AtomKind::Normal),
+                },
+                pos: SingleLineSpan {
+                    line: 0.into(),
+                    start_col: 2,
+                    end_col: 5,
+                },
+            },
+            MatchedPos {
+                kind: MatchKind::Novel {
+                    highlight: TokenKind::Atom(AtomKind::Normal),
+                },
+                pos: SingleLineSpan {
+                    line: 0.into(),
+                    start_col: 6,
+                    end_col: 8,
+                },
+            },
+        ];
+        let merged = color_positions(
+            Side::Left,
+            BackgroundColor::Dark,
+            true,
+            &FileFormat::PlainText,
+            &mps,
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].0.start_col, 0);
+        assert_eq!(merged[0].0.end_col, 5);
+        assert_eq!(merged[1].0.start_col, 6);
+        assert_eq!(merged[1].0.end_col, 8);
     }
 }
